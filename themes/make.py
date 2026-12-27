@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Motrani Abdelouahab
+# SPDX-License-Identifier: LGPL-3.0-or-later
 """Write the Bayan colour themes for Ptyxis and check their contrast."""
 from pathlib import Path
 

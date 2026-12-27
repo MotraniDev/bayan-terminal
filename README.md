@@ -17,7 +17,7 @@ Made for people who work with AI coding agents and other terminal apps in Arabic
 
 | | |
 |---|---|
-| **Direction by content** | A line is right-to-left when at least 30% of its letters are Arabic, even if it starts with `Git` or `Docker`. Paths, URLs and `code` in backticks are not counted. |
+| **Direction by content** | A line is right-to-left when at least 30% of its letters are Arabic, even if it starts with `Git` or `Docker`. Paths, URLs and `code` in backticks are not counted. Lines of code stay left-to-right. |
 | **Boxes and tables stay intact** | Borders drawn by terminal apps do not move; the text between them is ordered cell by cell. |
 | **On by default** | No escape sequences to type. |
 | **Bayan Mono** | A terminal font for Arabic: joined letters, vowel marks, as bright as the English beside it. |
@@ -56,8 +56,9 @@ Open the menu, then Preferences → Appearance, and pick one of the **Bayan** th
 
 - **Turn off other Arabic "fixers".** A wrapper or script that reorders or reshapes Arabic will
   now reorder it a second time and break it. Run your programs directly.
-- **Code with Arabic in it** can flip to right-to-left when a line has a lot of Arabic in strings
-  or comments. This is the next thing to fix.
+- **Code** stays left-to-right when its Arabic is in quotes or comments. A terminal cannot know
+  what is code, so a line with unquoted Arabic names, a string that runs over several lines, or a
+  line that begins with `#` is treated as ordinary text.
 - **While typing**, the `~/.` at the start of a path inside an Arabic line can be drawn apart from
   the rest. The text itself is correct.
 - **Tables** keep their left-to-right column order; the text inside each cell is right.
@@ -74,10 +75,15 @@ shorter. Append it to `~/.config/gtk-4.0/gtk.css`.
   with the text (not only a screenshot) and the program that printed it.
 - If Bayan Terminal helps you, a ⭐ helps other Arabic speakers find it.
 
-## Credits and licence
+## Licence and rights
 
-- [VTE](https://gitlab.gnome.org/GNOME/vte) by the GNOME project. The patch is under the same
-  licence, LGPL-3.0-or-later ([LICENSE](LICENSE), [LICENSE.GPL3](LICENSE.GPL3)).
-- Bayan Mono is built from [Kawkab Mono](https://github.com/aiaf/kawkab-mono) by Abdullah Arif,
-  under the SIL Open Font License 1.1 ([fonts/OFL.txt](fonts/OFL.txt)).
+Copyright (C) 2026 Motrani Abdelouahab. Free software under
+[LGPL-3.0-or-later](LICENSE); the font is under the [SIL OFL 1.1](fonts/OFL.txt).
+Keep the notices, share your changes, and give modified versions their own name.
+Details: [COPYRIGHT.md](COPYRIGHT.md).
+
+## Credits
+
+- [VTE](https://gitlab.gnome.org/GNOME/vte) by the GNOME project.
+- [Kawkab Mono](https://github.com/aiaf/kawkab-mono) by Abdullah Arif, the base of Bayan Mono.
 - Built with help from AI coding agents (Claude Code and Grok).

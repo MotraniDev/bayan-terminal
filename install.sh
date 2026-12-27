@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 Motrani Abdelouahab
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Bayan Terminal: Ptyxis with an Arabic-friendly VTE, font and colour themes.
 # Installs for the current user only. The system VTE is not changed.
 #

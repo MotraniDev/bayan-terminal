@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Motrani Abdelouahab
+# SPDX-License-Identifier: LGPL-3.0-or-later
 """Build Bayan Mono from Kawkab Mono (SIL Open Font License 1.1).
 
 Run: uv run --with fonttools --with skia-pathops python fonts/build.py SOURCE_DIR OUT_DIR [SCALE]
@@ -16,6 +18,9 @@ import pathops
 from fontTools.pens.cu2quPen import Cu2QuPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import TTFont
+
+NOTICE = ("Bayan Mono modifications copyright (c) 2026 Motrani Abdelouahab, "
+          "with Reserved Font Name 'Bayan Mono'.")
 
 # Which Kawkab weight each style is drawn from, and the size relative to Kawkab.
 STYLES = {"Regular": ("Regular", 12), "Bold": ("Bold", 0)}
@@ -79,6 +84,9 @@ def resize(font, scale):
 
 def rename(font, style):
     names = font["name"]
+    for record in names.names:
+        if record.nameID == 0:  # keep the original notice and add ours
+            record.string = f"{record.toUnicode()} {NOTICE}"
     for name_id in (16, 17):
         names.removeNames(nameID=name_id)
     new = {1: "Bayan Mono", 2: style, 3: f"BayanMono-{style}",

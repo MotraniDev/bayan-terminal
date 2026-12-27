@@ -1,9 +1,13 @@
-diff --git a/src/bayan-test.cc b/src/bayan-test.cc
+diff --git c/src/bayan-test.cc w/src/bayan-test.cc
 new file mode 100644
-index 0000000..0daf2f8
+index 0000000..aad9d33
 --- /dev/null
-+++ b/src/bayan-test.cc
-@@ -0,0 +1,86 @@
++++ w/src/bayan-test.cc
+@@ -0,0 +1,132 @@
++/*
++ * Copyright (C) 2026 Motrani Abdelouahab
++ * SPDX-License-Identifier: LGPL-3.0-or-later
++ */
 +/* Acceptance tests for bayan.hh. */
 +#include <glib.h>
 +
@@ -68,6 +72,46 @@ index 0000000..0daf2f8
 +        g_assert_false(rtl(U"│ ── │", false));
 +}
 +
++/* Arabic only in strings and comments: the line stays left-to-right. */
++static void
++test_code(void)
++{
++        char32_t const* const code[] = {
++                U"fn main() { println!(\"مرحبا بالعالم\"); }",
++                U"let name = \"أحمد محمد العربي\"; // اسم المستخدم",
++                U"    // هذه الدالة تحسب المجموع الكلي",
++                U"/* تعليق طويل عن هذه الدالة */",
++                U"echo \"مرحبا بكم في البرنامج\"",
++                U"print('أهلا وسهلا بكم')",
++                U"  \"name\": \"أحمد محمد\",",
++                U"total = 0  # ابدأ العد من الصفر",
++                U"say(\"قال \\\"نعم\\\" ثم خرج\");",
++                U" print(\"أهلا وسهلا بكم\") ",
++        };
++        for (auto const line : code)
++                g_assert_false(rtl(line, true));
++}
++
++/* Arabic sentences that look a little like code. */
++static void
++test_not_code(void)
++{
++        char32_t const* const prose[] = {
++                U"Git يحفظ \"التغييرات\" في المشروع",
++                U"# عنوان القسم الأول",
++                U"## Git وأوامره الأساسية",
++                U"\"مرحبا بكم\"",
++                U"قال المستخدم \"hello\" ثم خرج من البرنامج",
++                U"استخدم // لكتابة التعليقات",
++                U"src/*.rs هي ملفات المشروع الأساسية",
++                U"https://example.com موقع المشروع الرسمي",
++                U"Rust's لغة سريعة وآمنة للمبرمج's",
++                U"C# لغة برمجة من مايكروسوفت",
++        };
++        for (auto const line : prose)
++                g_assert_true(rtl(line, false));
++}
++
 +static void
 +test_split(void)
 +{
@@ -87,15 +131,21 @@ index 0000000..0daf2f8
 +        g_test_add_func("/bayan/direction/english", test_english);
 +        g_test_add_func("/bayan/direction/not-counted", test_not_counted);
 +        g_test_add_func("/bayan/direction/nothing-to-count", test_nothing_to_count);
++        g_test_add_func("/bayan/direction/code", test_code);
++        g_test_add_func("/bayan/direction/not-code", test_not_code);
 +        g_test_add_func("/bayan/split", test_split);
 +        return g_test_run();
 +}
-diff --git a/src/bayan.cc b/src/bayan.cc
+diff --git c/src/bayan.cc w/src/bayan.cc
 new file mode 100644
-index 0000000..3105c83
+index 0000000..8db668f
 --- /dev/null
-+++ b/src/bayan.cc
-@@ -0,0 +1,128 @@
++++ w/src/bayan.cc
+@@ -0,0 +1,242 @@
++/*
++ * Copyright (C) 2026 Motrani Abdelouahab
++ * SPDX-License-Identifier: LGPL-3.0-or-later
++ */
 +#include "config.h"
 +
 +#include <glib.h>
@@ -156,6 +206,102 @@ index 0000000..3105c83
 +                (*ltr_letters)++;
 +        return true;
 +}
++
++/* The quote closing the one at @open, or @len when there is none. */
++size_t
++closing_quote(uint32_t const* text, size_t len, size_t open)
++{
++        for (size_t i = open + 1; i < len; i++) {
++                if (text[i] == '\\')
++                        i++;
++                else if (text[i] == text[open])
++                        return i;
++        }
++        return len;
++}
++
++/* "//" or a slash-star at @i opening a comment, not part of a URL or a glob. */
++bool
++opens_comment(uint32_t const* text, size_t len, size_t i)
++{
++        if (text[i] != '/' || i + 1 >= len)
++                return false;
++        bool const spaced = i == 0 || is_separator(text[i - 1]);
++        if (text[i + 1] == '*')
++                return spaced;
++        if (text[i + 1] != '/')
++                return false;
++        return spaced || text[i - 1] == ';' || text[i - 1] == '{' ||
++               text[i - 1] == '}' || text[i - 1] == ')' || text[i - 1] == ',';
++}
++
++/* A line of program code that has RTL letters only in its strings and
++ * comments. A terminal gets no markup, so this is judged from the text:
++ * no RTL letter outside quotes and comments, and something that looks like
++ * code there (a Latin letter, a Latin string, or a comment marker). */
++bool
++is_code(uint32_t const* text, size_t len, std::vector<size_t>* marks = nullptr)
++{
++        size_t rtl_letters = 0;
++        size_t ltr_letters = 0;
++        bool comment = false;
++
++        for (size_t i = 0; i < len; i++) {
++                uint32_t const c = text[i];
++
++                /* An apostrophe after a letter (don't) is not a quote. */
++                if (c == '"' || c == '`' ||
++                    (c == '\'' && (i == 0 || !g_unichar_isalpha(text[i - 1])))) {
++                        size_t const close = closing_quote(text, len, i);
++                        if (close < len) {
++                                size_t rtl = 0, ltr = 0;
++                                for (size_t j = i + 1; j < close; j++)
++                                        count_letter(text[j], &rtl, &ltr);
++                                if (rtl == 0)
++                                        ltr_letters += ltr;
++                                if (marks) {
++                                        marks->push_back(i);
++                                        marks->push_back(close);
++                                }
++                                i = close;
++                                continue;
++                        }
++                }
++
++                if (opens_comment(text, len, i)) {
++                        comment = true;
++                        if (marks) {
++                                marks->push_back(i);
++                                marks->push_back(i + 1);
++                        }
++                        if (text[i + 1] == '/')
++                                break;
++                        /* Skip to the end of the block comment. */
++                        for (i += 2; i + 1 < len; i++)
++                                if (text[i] == '*' && text[i + 1] == '/')
++                                        break;
++                        if (marks && i + 1 < len) {
++                                marks->push_back(i);
++                                marks->push_back(i + 1);
++                        }
++                        i++;
++                        continue;
++                }
++
++                /* "# " after code. At the start of a line it may be a heading. */
++                if (c == '#' && ltr_letters > 0 && is_separator(text[i - 1]) &&
++                    i + 1 < len && text[i + 1] == ' ') {
++                        comment = true;
++                        if (marks)
++                                marks->push_back(i);
++                        break;
++                }
++
++                count_letter(c, &rtl_letters, &ltr_letters);
++        }
++
++        return rtl_letters == 0 && (ltr_letters > 0 || comment);
++}
 +#endif
 +
 +} // namespace
@@ -170,6 +316,9 @@ index 0000000..3105c83
 +#else
 +        if (text == nullptr || len == 0)
 +                return fallback_rtl;
++
++        if (is_code(text, len))
++                return false;
 +
 +        size_t rtl_letters = 0;
 +        size_t ltr_letters = 0;
@@ -205,6 +354,17 @@ index 0000000..3105c83
 +#endif
 +}
 +
++std::vector<size_t>
++code_marks(uint32_t const* text, size_t len)
++{
++        std::vector<size_t> marks;
++#if WITH_FRIBIDI
++        if (text == nullptr || !is_code(text, len, &marks))
++                marks.clear();
++#endif
++        return marks;
++}
++
 +std::vector<Segment>
 +split_row(uint32_t const* text, size_t len)
 +{
@@ -224,13 +384,16 @@ index 0000000..3105c83
 +}
 +
 +} // namespace bayan
-diff --git a/src/bayan.hh b/src/bayan.hh
+diff --git c/src/bayan.hh w/src/bayan.hh
 new file mode 100644
-index 0000000..9fc465a
+index 0000000..e4abcae
 --- /dev/null
-+++ b/src/bayan.hh
-@@ -0,0 +1,35 @@
++++ w/src/bayan.hh
+@@ -0,0 +1,43 @@
 +/*
++ * Copyright (C) 2026 Motrani Abdelouahab
++ * SPDX-License-Identifier: LGPL-3.0-or-later
++ *
 + * Arabic-friendly additions to VTE's BiDi handling.
 + *
 + * This file is free software: you can redistribute it and/or modify it under
@@ -252,6 +415,11 @@ index 0000000..9fc465a
 + * count, returns @fallback_rtl. */
 +bool is_rtl(uint32_t const* text, size_t len, bool fallback_rtl);
 +
++/* For a line of code, the positions of the quotes and comment markers. Treating
++ * them as left-to-right keeps each string and comment in its own place. Empty
++ * for any other line. */
++std::vector<size_t> code_marks(uint32_t const* text, size_t len);
++
 +/* Box drawing and block element characters, U+2500..U+259F. */
 +bool is_border(uint32_t c);
 +
@@ -265,12 +433,16 @@ index 0000000..9fc465a
 +std::vector<Segment> split_row(uint32_t const* text, size_t len);
 +
 +} // namespace bayan
-diff --git a/src/bidi-test.cc b/src/bidi-test.cc
+diff --git c/src/bidi-test.cc w/src/bidi-test.cc
 new file mode 100644
-index 0000000..1ffe177
+index 0000000..bdac0e9
 --- /dev/null
-+++ b/src/bidi-test.cc
-@@ -0,0 +1,313 @@
++++ w/src/bidi-test.cc
+@@ -0,0 +1,342 @@
++/*
++ * Copyright (C) 2026 Motrani Abdelouahab
++ * SPDX-License-Identifier: LGPL-3.0-or-later
++ */
 +/* BiDi checks that do not need a window: RingView drives BidiRunner. */
 +#include "config.h"
 +
@@ -547,6 +719,30 @@ index 0000000..1ffe177
 +        g_assert_true(bidi->vis_is_rtl((int)bidi->log2vis(3)));
 +}
 +
++/* In code, a string and a comment are ordered each in its own place. */
++static void
++test_code_string_and_comment(void)
++{
++        /* Only the letters inside the string and inside the comment swap. */
++        int const expect[] = {0, 1, 2, 4, 3, 5, 6, 7, 8, 9, 10, 12, 11};
++
++        Fixture fx;
++        auto* row = fx.add(FLAG_IMPLICIT | FLAG_AUTO);
++        append_text(row, U"a \"اب\"; // جد");
++        auto* bidi = fx.update(fx.ring.delta(), 13, false);
++        assert_bijection(bidi, 13);
++        for (int col = 0; col < 13; col++)
++                g_assert_cmpint((int)bidi->vis2log(col), ==, expect[col]);
++
++        Fixture box;
++        auto* brow = box.add(FLAG_IMPLICIT | FLAG_AUTO);
++        append_text(brow, U"│a \"اب\"; // جد│");
++        auto* bbidi = box.update(box.ring.delta(), 15, false);
++        assert_bijection(bbidi, 15);
++        for (int col = 0; col < 13; col++)
++                g_assert_cmpint((int)bbidi->vis2log(col + 1), ==, expect[col] + 1);
++}
++
 +/* A soft-wrapped pair is one paragraph: borders are not pinned per row. */
 +static void
 +test_wrapped_paragraph_unchanged(void)
@@ -582,13 +778,21 @@ index 0000000..1ffe177
 +        g_test_add_func("/bidi/border/combining", test_combining_mark);
 +        g_test_add_func("/bidi/border/double-width", test_double_width);
 +        g_test_add_func("/bidi/border/wrapped", test_wrapped_paragraph_unchanged);
++        g_test_add_func("/bidi/code/string-and-comment", test_code_string_and_comment);
 +        return g_test_run();
 +}
-diff --git a/src/bidi.cc b/src/bidi.cc
-index 97f193f..3e6a667 100644
---- a/src/bidi.cc
-+++ b/src/bidi.cc
-@@ -43,6 +43,7 @@
+diff --git c/src/bidi.cc w/src/bidi.cc
+index 97f193f..f33ef09 100644
+--- c/src/bidi.cc
++++ w/src/bidi.cc
+@@ -1,5 +1,6 @@
+ /*
+  * Copyright © 2018–2019 Egmont Koblinger
++ * Modified for Bayan Terminal in 2026. Changes: Copyright (C) 2026 Motrani Abdelouahab
+  *
+  * This library is free software: you can redistribute it and/or modify
+  * it under the terms of the GNU Lesser General Public License as published
+@@ -43,6 +44,7 @@
  #include "config.h"
  
  #include "bidi.hh"
@@ -596,7 +800,7 @@ index 97f193f..3e6a667 100644
  #include "debug.hh"
  #include "vtedefines.hh"
  #include "vteinternal.hh"
-@@ -373,6 +374,289 @@ BidiRunner::explicit_paragraph(vte::grid::row_t start, vte::grid::row_t end,
+@@ -373,6 +375,293 @@ BidiRunner::explicit_paragraph(vte::grid::row_t start, vte::grid::row_t end,
  }
  
  #if WITH_FRIBIDI
@@ -686,6 +890,10 @@ index 97f193f..3e6a667 100644
 +        FriBidiParType pbase_dir = rtl ? FRIBIDI_PAR_RTL : FRIBIDI_PAR_LTR;
 +
 +        fribidi_get_bidi_types(fribidi_chars, count, fribidi_chartypes);
++        if (!rtl) {
++                for (auto const i : bayan::code_marks((uint32_t const*)fribidi_chars, count))
++                        fribidi_chartypes[i] = FRIBIDI_TYPE_LTR;
++        }
 +        fribidi_get_bracket_types(fribidi_chars, count, fribidi_chartypes, fribidi_brackettypes);
 +        fribidi_get_joining_types(fribidi_chars, count, fribidi_joiningtypes);
 +        FriBidiLevel level = fribidi_get_par_embedding_levels_ex(fribidi_chartypes,
@@ -886,7 +1094,7 @@ index 97f193f..3e6a667 100644
  /* Figure out the mapping for the implicit paragraph between the given rows.
   * Returns success. */
  bool
-@@ -404,6 +688,12 @@ BidiRunner::implicit_paragraph(vte::grid::row_t start, vte::grid::row_t end, boo
+@@ -404,6 +693,12 @@ BidiRunner::implicit_paragraph(vte::grid::row_t start, vte::grid::row_t end, boo
          rtl = row_data->attr.bidi_flags & VTE_BIDI_FLAG_RTL;
          autodir = row_data->attr.bidi_flags & VTE_BIDI_FLAG_AUTO;
  
@@ -899,7 +1107,7 @@ index 97f193f..3e6a667 100644
          int lines[VTE_RINGVIEW_PARAGRAPH_LENGTH_MAX + 1];  /* offsets to the beginning of lines */
          lines[0] = 0;
          int line = 0;   /* line number within the paragraph */
-@@ -555,8 +845,16 @@ BidiRunner::implicit_paragraph(vte::grid::row_t start, vte::grid::row_t end, boo
+@@ -555,10 +850,22 @@ BidiRunner::implicit_paragraph(vte::grid::row_t start, vte::grid::row_t end, boo
          fribidi_joiningtypes = workspace.joining_types_data();
          fribidi_levels = workspace.levels_data();
  
@@ -917,12 +1125,25 @@ index 97f193f..3e6a667 100644
 +        }
  
          fribidi_get_bidi_types (fribidi_chars, count, fribidi_chartypes);
++        if (autodir && pbase_dir == FRIBIDI_PAR_LTR) {
++                for (auto const i : bayan::code_marks((uint32_t const*)fribidi_chars, count))
++                        fribidi_chartypes[i] = FRIBIDI_TYPE_LTR;
++        }
          fribidi_get_bracket_types (fribidi_chars, count, fribidi_chartypes, fribidi_brackettypes);
-diff --git a/src/bidi.hh b/src/bidi.hh
-index 46d2988..07b3c41 100644
---- a/src/bidi.hh
-+++ b/src/bidi.hh
-@@ -237,6 +237,19 @@ private:
+         fribidi_get_joining_types (fribidi_chars, count, fribidi_joiningtypes);
+         level = fribidi_get_par_embedding_levels_ex (fribidi_chartypes, fribidi_brackettypes, count, &pbase_dir, fribidi_levels) - 1;
+diff --git c/src/bidi.hh w/src/bidi.hh
+index 46d2988..34240ca 100644
+--- c/src/bidi.hh
++++ w/src/bidi.hh
+@@ -1,5 +1,6 @@
+ /*
+  * Copyright © 2018–2019 Egmont Koblinger
++ * Modified for Bayan Terminal in 2026. Changes: Copyright (C) 2026 Motrani Abdelouahab
+  *
+  * This library is free software: you can redistribute it and/or modify
+  * it under the terms of the GNU Lesser General Public License as published
+@@ -237,6 +238,19 @@ private:
          void explicit_line_shape(vte::grid::row_t row);
  
          bool implicit_paragraph(vte::grid::row_t start, vte::grid::row_t end, bool do_shaping);
@@ -942,11 +1163,18 @@ index 46d2988..07b3c41 100644
  #endif
  };
  
-diff --git a/src/meson.build b/src/meson.build
-index ac1df21..9c3bfa0 100644
---- a/src/meson.build
-+++ b/src/meson.build
-@@ -222,6 +222,8 @@ vte_glue_sources = files(
+diff --git c/src/meson.build w/src/meson.build
+index ac1df21..960ce9d 100644
+--- c/src/meson.build
++++ w/src/meson.build
+@@ -1,5 +1,6 @@
+ # Copyright © 2018, 2019 Iñigo Martínez
+ # Copyright © 2019 Christian Persch
++# Modified for Bayan Terminal in 2026. Changes: Copyright (C) 2026 Motrani Abdelouahab
+ #
+ # This library is free software: you can redistribute it and/or modify
+ # it under the terms of the GNU Lesser General Public License as published
+@@ -222,6 +223,8 @@ vte_glue_sources = files(
  
  libvte_common_sources = base16_sources + color_lightness_sources + cairo_glue_sources + color_sources + config_sources + debug_sources + glib_glue_sources + gtk_glue_sources + libc_glue_sources + modes_sources + pango_glue_sources + parser_sources + pastify_sources + pcre2_glue_sources + properties_sources + pty_sources + refptr_sources + regex_sources + std_glue_sources + utf8_sources + uuid_sources + vte_uuid_sources + vte_glue_sources + files(
    'attr.hh',
@@ -955,7 +1183,7 @@ index ac1df21..9c3bfa0 100644
    'bidi.cc',
    'bidi.hh',
    'box-drawing.hh',
-@@ -689,6 +691,30 @@ test_base16 = executable(
+@@ -689,6 +692,30 @@ test_base16 = executable(
  
  test_units += [test_base16,]
  
@@ -986,11 +1214,19 @@ index ac1df21..9c3bfa0 100644
  test_colors_sources = config_sources + debug_sources + glib_glue_sources + color_sources + files(
    'color-test.cc',
  )
-diff --git a/src/modes.py b/src/modes.py
-index 11af06c..d944109 100755
---- a/src/modes.py
-+++ b/src/modes.py
-@@ -1228,11 +1228,14 @@ modes = [
+diff --git c/src/modes.py w/src/modes.py
+index 11af06c..e58c761 100755
+--- c/src/modes.py
++++ w/src/modes.py
+@@ -1,6 +1,7 @@
+ #!/usr/bin/env python3
+ #
+ # Copyright © 2018, 2020 Christian Persch
++# Modified for Bayan Terminal in 2026. Changes: Copyright (C) 2026 Motrani Abdelouahab
+ #
+ # This library is free software: you can redistribute it and/or modify
+ # it under the terms of the GNU Lesser General Public License as published
+@@ -1228,11 +1229,14 @@ modes = [
  
      # Whether BiDi paragraph direction is autodetected.
      #
@@ -1007,11 +1243,19 @@ index 11af06c..d944109 100755
  
      # XTERM:
  
-diff --git a/src/vte.cc b/src/vte.cc
-index 6fa8ade..338c276 100644
---- a/src/vte.cc
-+++ b/src/vte.cc
-@@ -8332,6 +8332,11 @@ Terminal::Terminal(vte::platform::Widget* w,
+diff --git c/src/vte.cc w/src/vte.cc
+index 6fa8ade..2ac991a 100644
+--- c/src/vte.cc
++++ w/src/vte.cc
+@@ -1,6 +1,7 @@
+ /*
+  * Copyright (C) 2001-2004,2009,2010 Red Hat, Inc.
+  * Copyright © 2008, 2009, 2010, 2020 Christian Persch
++ * Modified for Bayan Terminal in 2026. Changes: Copyright (C) 2026 Motrani Abdelouahab
+  *
+  * This library is free software: you can redistribute it and/or modify
+  * it under the terms of the GNU Lesser General Public License as published
+@@ -8332,6 +8333,11 @@ Terminal::Terminal(vte::platform::Widget* w,
          m_screen(&m_normal_screen),
          m_termprops{termprops_registry()}
  {
@@ -1023,7 +1267,7 @@ index 6fa8ade..338c276 100644
          /* Inits allocation to 1x1 @ -1,-1 */
          cairo_rectangle_int_t allocation;
          gtk_widget_get_allocation(m_widget, &allocation);
-@@ -10738,6 +10743,8 @@ Terminal::reset(bool clear_tabstops,
+@@ -10738,6 +10744,8 @@ Terminal::reset(bool clear_tabstops,
          m_modes_ecma.reset();
          m_modes_private.clear_saved();
          m_modes_private.reset();
