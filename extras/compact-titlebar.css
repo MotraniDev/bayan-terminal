@@ -1,0 +1,22 @@
+/* Shorter title bar in Ptyxis and Bayan Terminal only. Delete this block to undo. */
+window.ptyxis-window headerbar.main-header-bar {
+  min-height: 28px;
+  padding: 0;
+}
+window.ptyxis-window headerbar.main-header-bar > windowhandle > box {
+  padding-top: 1px;
+  padding-bottom: 1px;
+}
+window.ptyxis-window headerbar.main-header-bar button,
+window.ptyxis-window headerbar.main-header-bar menubutton > button {
+  min-height: 24px;
+  min-width: 24px;
+  margin-top: 0;
+  margin-bottom: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+window.ptyxis-window headerbar.main-header-bar windowtitle {
+  min-height: 0;
+  margin: 0;
+}

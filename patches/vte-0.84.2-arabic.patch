@@ -1,0 +1,1034 @@
+diff --git a/src/bayan-test.cc b/src/bayan-test.cc
+new file mode 100644
+index 0000000..0daf2f8
+--- /dev/null
++++ b/src/bayan-test.cc
+@@ -0,0 +1,86 @@
++/* Acceptance tests for bayan.hh. */
++#include <glib.h>
++
++#include <string>
++#include <vector>
++
++#include "bayan.hh"
++
++static bool
++rtl(char32_t const* s, bool fallback)
++{
++        auto const u = std::u32string{s};
++        auto const v = std::vector<uint32_t>(u.begin(), u.end());
++        return bayan::is_rtl(v.data(), v.size(), fallback);
++}
++
++/* Segments as "T0-3 B3-4": T is text, B is border. */
++static std::string
++split(char32_t const* s)
++{
++        auto const u = std::u32string{s};
++        auto const v = std::vector<uint32_t>(u.begin(), u.end());
++        auto out = std::string{};
++        for (auto const& seg : bayan::split_row(v.data(), v.size())) {
++                if (!out.empty())
++                        out += ' ';
++                out += seg.border ? 'B' : 'T';
++                out += std::to_string(seg.begin) + "-" + std::to_string(seg.end);
++        }
++        return out;
++}
++
++static void
++test_arabic_after_english_word(void)
++{
++        g_assert_true(rtl(U"Git يحفظ كل التغييرات", false));
++        g_assert_true(rtl(U"Docker أداة لتشغيل البرامج", false));
++}
++
++static void
++test_english(void)
++{
++        g_assert_false(rtl(U"This is an English paragraph.", true));
++        g_assert_false(rtl(U"The word مرحبا means hello.", true));
++}
++
++static void
++test_not_counted(void)
++{
++        g_assert_true(rtl(U"شغّل `cargo build --release && cargo test --all-targets` ثم انتظر", false));
++        g_assert_true(rtl(U"عدّل الملف ~/.config/hypr/hyprland.lua", false));
++        g_assert_true(rtl(U"افتح https://example.com/a/very/long/english/path/to/documentation الآن", false));
++        g_assert_true(rtl(U"أرسل إلى someone.with.a.long.name@example.com اليوم", false));
++}
++
++static void
++test_nothing_to_count(void)
++{
++        g_assert_true(rtl(U"12 + 30 = 42", true));
++        g_assert_false(rtl(U"12 + 30 = 42", false));
++        g_assert_true(rtl(U"", true));
++        g_assert_false(rtl(U"│ ── │", false));
++}
++
++static void
++test_split(void)
++{
++        g_assert_cmpstr(split(U"abc").c_str(), ==, "T0-3");
++        g_assert_cmpstr(split(U"│ مرحبا │").c_str(), ==, "B0-1 T1-8 B8-9");
++        g_assert_cmpstr(split(U"╭───╮").c_str(), ==, "B0-5");
++        g_assert_cmpstr(split(U"").c_str(), ==, "");
++        g_assert_cmpstr(split(U"a││b").c_str(), ==, "T0-1 B1-3 T3-4");
++        g_assert_cmpstr(split(U"a | b").c_str(), ==, "T0-5");
++}
++
++int
++main(int argc, char* argv[])
++{
++        g_test_init(&argc, &argv, nullptr);
++        g_test_add_func("/bayan/direction/arabic-after-english-word", test_arabic_after_english_word);
++        g_test_add_func("/bayan/direction/english", test_english);
++        g_test_add_func("/bayan/direction/not-counted", test_not_counted);
++        g_test_add_func("/bayan/direction/nothing-to-count", test_nothing_to_count);
++        g_test_add_func("/bayan/split", test_split);
++        return g_test_run();
++}
+diff --git a/src/bayan.cc b/src/bayan.cc
+new file mode 100644
+index 0000000..3105c83
+--- /dev/null
++++ b/src/bayan.cc
+@@ -0,0 +1,128 @@
++#include "config.h"
++
++#include <glib.h>
++
++#include "bayan.hh"
++
++#if WITH_FRIBIDI
++#include <fribidi.h>
++#endif
++
++namespace bayan {
++
++bool
++is_border(uint32_t c)
++{
++        return c >= 0x2500 && c <= 0x259F;
++}
++
++namespace {
++
++bool
++is_separator(uint32_t c)
++{
++        /* Borders break a word the same way whitespace does, so a path
++         * drawn inside a box is not one token with the box itself. */
++        return g_unichar_isspace(c) || is_border(c);
++}
++
++/* A whitespace-delimited token that is a path, URL or address. */
++bool
++word_skipped(uint32_t const* text, size_t begin, size_t end)
++{
++        if (begin >= end)
++                return true;
++        if (text[begin] == '~')
++                return true;
++        for (size_t i = begin; i < end; i++) {
++                uint32_t c = text[i];
++                if (c == '/' || c == '\\' || c == '@')
++                        return true;
++                if (c == ':' && i + 2 < end && text[i + 1] == '/' && text[i + 2] == '/')
++                        return true;
++        }
++        return false;
++}
++
++#if WITH_FRIBIDI
++bool
++count_letter(uint32_t c, size_t* rtl_letters, size_t* ltr_letters)
++{
++        FriBidiCharType type = fribidi_get_bidi_type(c);
++        /* Letters only: harakat are NSM, digits are EN/AN, punctuation is not. */
++        if (!FRIBIDI_IS_LETTER(type))
++                return false;
++        if (FRIBIDI_IS_RTL(type))
++                (*rtl_letters)++;
++        else
++                (*ltr_letters)++;
++        return true;
++}
++#endif
++
++} // namespace
++
++bool
++is_rtl(uint32_t const* text, size_t len, bool fallback_rtl)
++{
++#if !WITH_FRIBIDI
++        (void)text;
++        (void)len;
++        return fallback_rtl;
++#else
++        if (text == nullptr || len == 0)
++                return fallback_rtl;
++
++        size_t rtl_letters = 0;
++        size_t ltr_letters = 0;
++        bool in_code = false;
++        size_t i = 0;
++
++        while (i < len) {
++                uint32_t c = text[i];
++                if (c == '`') {
++                        in_code = !in_code;
++                        i++;
++                        continue;
++                }
++                if (in_code || is_separator(c)) {
++                        i++;
++                        continue;
++                }
++
++                size_t begin = i;
++                while (i < len && text[i] != '`' && !is_separator(text[i]))
++                        i++;
++                if (word_skipped(text, begin, i))
++                        continue;
++                for (size_t j = begin; j < i; j++)
++                        count_letter(text[j], &rtl_letters, &ltr_letters);
++        }
++
++        size_t total = rtl_letters + ltr_letters;
++        if (total == 0)
++                return fallback_rtl;
++        /* Right-to-left when at least 30% of the counted letters are RTL. */
++        return rtl_letters * 10 >= total * 3;
++#endif
++}
++
++std::vector<Segment>
++split_row(uint32_t const* text, size_t len)
++{
++        std::vector<Segment> out;
++        if (text == nullptr || len == 0)
++                return out;
++
++        size_t i = 0;
++        while (i < len) {
++                bool border = is_border(text[i]);
++                size_t begin = i;
++                while (i < len && is_border(text[i]) == border)
++                        i++;
++                out.push_back(Segment{begin, i, border});
++        }
++        return out;
++}
++
++} // namespace bayan
+diff --git a/src/bayan.hh b/src/bayan.hh
+new file mode 100644
+index 0000000..9fc465a
+--- /dev/null
++++ b/src/bayan.hh
+@@ -0,0 +1,35 @@
++/*
++ * Arabic-friendly additions to VTE's BiDi handling.
++ *
++ * This file is free software: you can redistribute it and/or modify it under
++ * the terms of the GNU Lesser General Public License as published by the Free
++ * Software Foundation, either version 3 of the License, or (at your option)
++ * any later version.
++ */
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace bayan {
++
++/* Direction of an autodetected paragraph or segment: right-to-left when at
++ * least 30% of the counted letters are right-to-left. Text between backticks
++ * and words that are paths, URLs or addresses are not counted. With nothing to
++ * count, returns @fallback_rtl. */
++bool is_rtl(uint32_t const* text, size_t len, bool fallback_rtl);
++
++/* Box drawing and block element characters, U+2500..U+259F. */
++bool is_border(uint32_t c);
++
++struct Segment {
++        size_t begin;
++        size_t end;
++        bool border;
++};
++
++/* Splits a row into alternating border runs and text runs covering [0, len). */
++std::vector<Segment> split_row(uint32_t const* text, size_t len);
++
++} // namespace bayan
+diff --git a/src/bidi-test.cc b/src/bidi-test.cc
+new file mode 100644
+index 0000000..1ffe177
+--- /dev/null
++++ b/src/bidi-test.cc
+@@ -0,0 +1,313 @@
++/* BiDi checks that do not need a window: RingView drives BidiRunner. */
++#include "config.h"
++
++#include <glib.h>
++
++#include <string>
++#include <vector>
++
++#include "ringview.hh"
++#include "vterowdata.hh"
++#include "vteunistr.h"
++
++/* Same bits as VTE_BIDI_FLAG_* in vteinternal.hh. */
++static constexpr guint8 FLAG_IMPLICIT = 1 << 0;
++static constexpr guint8 FLAG_RTL      = 1 << 1;
++static constexpr guint8 FLAG_AUTO     = 1 << 2;
++
++static void
++append_text(VteRowData* row, char32_t const* s)
++{
++        for (; *s != 0; s++) {
++                VteCell cell = basic_cell;
++                cell.c = *s;
++                _vte_row_data_append(row, &cell);
++        }
++}
++
++static void
++append_cell(VteRowData* row, vteunistr c, unsigned columns, bool fragment)
++{
++        VteCell cell = basic_cell;
++        cell.c = c;
++        cell.attr.set_columns(columns);
++        cell.attr.set_fragment(fragment);
++        _vte_row_data_append(row, &cell);
++}
++
++static void
++assert_bijection(vte::base::BidiRow const* bidi, int width)
++{
++        auto seen = std::vector<int>(width, 0);
++        for (int logical = 0; logical < width; logical++) {
++                int visual = (int)bidi->log2vis(logical);
++                g_assert_cmpint(visual, >=, 0);
++                g_assert_cmpint(visual, <, width);
++                g_assert_cmpint(seen[visual], ==, 0);
++                seen[visual] = 1;
++                g_assert_cmpint((int)bidi->vis2log(visual), ==, logical);
++        }
++}
++
++/* One ring, one view, rows appended by the test. */
++struct Fixture {
++        vte::base::Ring ring{8, false};
++        vte::base::RingView view{};
++
++        VteRowData* add(guint8 flags)
++        {
++                return ring.append(flags);
++        }
++
++        vte::base::BidiRow const* update(vte::grid::row_t row, int width, bool shaping)
++        {
++                view.set_ring(&ring);
++                view.set_width(width);
++                view.set_rows(ring.delta(), ring.length());
++                view.set_enable_bidi(true);
++                view.set_enable_shaping(shaping);
++                view.update();
++                return view.get_bidirow(row);
++        }
++};
++
++/* Leading Latin, mostly Arabic: not FriBidi's first-strong rule. */
++static void
++test_majority_rtl(void)
++{
++        Fixture fx;
++        auto* row = fx.add(FLAG_IMPLICIT | FLAG_AUTO);
++        append_text(row, U"A مرحبا بالعالم");
++        auto* bidi = fx.update(fx.ring.delta(), 40, false);
++        g_assert_true(bidi->base_is_rtl());
++        assert_bijection(bidi, 40);
++}
++
++/* Arabic first, but most letters are Latin. */
++static void
++test_majority_ltr(void)
++{
++        Fixture fx;
++        auto* row = fx.add(FLAG_IMPLICIT | FLAG_AUTO);
++        append_text(row, U"مرحبا Hello world today");
++        auto* bidi = fx.update(fx.ring.delta(), 40, false);
++        g_assert_false(bidi->base_is_rtl());
++        assert_bijection(bidi, 40);
++}
++
++/* Without the auto flag the explicit direction is left alone. */
++static void
++test_explicit_direction(void)
++{
++        Fixture fx;
++        auto* row = fx.add(FLAG_IMPLICIT);
++        append_text(row, U"A مرحبا بالعالم");
++        auto* bidi = fx.update(fx.ring.delta(), 40, false);
++        g_assert_false(bidi->base_is_rtl());
++
++        Fixture rtl;
++        auto* rrow = rtl.add(FLAG_IMPLICIT | FLAG_RTL);
++        append_text(rrow, U"Hello");
++        auto* rbidi = rtl.update(rtl.ring.delta(), 40, false);
++        g_assert_true(rbidi->base_is_rtl());
++}
++
++/* No letters: the RTL flag is the fallback when auto is on. */
++static void
++test_fallback_when_nothing_to_count(void)
++{
++        Fixture on;
++        auto* row = on.add(FLAG_IMPLICIT | FLAG_AUTO | FLAG_RTL);
++        append_text(row, U"12 + 30");
++        g_assert_true(on.update(on.ring.delta(), 20, false)->base_is_rtl());
++
++        Fixture off;
++        auto* orow = off.add(FLAG_IMPLICIT | FLAG_AUTO);
++        append_text(orow, U"12 + 30");
++        g_assert_false(off.update(off.ring.delta(), 20, false)->base_is_rtl());
++}
++
++/* │اب│ — borders stay, the two letters swap inside them. */
++static void
++test_borders_hold_arabic(void)
++{
++        Fixture fx;
++        auto* row = fx.add(FLAG_IMPLICIT | FLAG_AUTO);
++        append_text(row, U"│اب│");
++        auto* bidi = fx.update(fx.ring.delta(), 4, true);
++        assert_bijection(bidi, 4);
++        g_assert_false(bidi->base_is_rtl());
++        g_assert_cmpint((int)bidi->vis2log(0), ==, 0);
++        g_assert_cmpint((int)bidi->vis2log(3), ==, 3);
++        g_assert_false(bidi->vis_is_rtl(0));
++        g_assert_false(bidi->vis_is_rtl(3));
++        /* Logical 1 is ا, logical 2 is ب. RTL run shows ب then ا. */
++        g_assert_cmpint((int)bidi->vis2log(1), ==, 2);
++        g_assert_cmpint((int)bidi->vis2log(2), ==, 1);
++        g_assert_true(bidi->vis_is_rtl(1));
++        g_assert_true(bidi->vis_is_rtl(2));
++        g_assert_true(bidi->has_foreign());
++}
++
++/* Borders and no RTL character: an explicit RTL row still mirrors as before. */
++static void
++test_borders_without_rtl_chars(void)
++{
++        Fixture fx;
++        auto* row = fx.add(FLAG_IMPLICIT | FLAG_RTL);
++        append_text(row, U"││││");
++        auto* bidi = fx.update(fx.ring.delta(), 4, false);
++        assert_bijection(bidi, 4);
++        g_assert_true(bidi->base_is_rtl());
++        g_assert_cmpint((int)bidi->vis2log(0), ==, 3);
++        g_assert_cmpint((int)bidi->vis2log(3), ==, 0);
++}
++
++/* Auto: English run stays LTR, Arabic run is RTL, borders stay. */
++static void
++test_segments_own_direction(void)
++{
++        Fixture fx;
++        auto* row = fx.add(FLAG_IMPLICIT | FLAG_AUTO);
++        append_text(row, U"│abc│ا│");
++        auto* bidi = fx.update(fx.ring.delta(), 7, false);
++        assert_bijection(bidi, 7);
++        g_assert_false(bidi->base_is_rtl());
++        for (int col = 0; col < 7; col++)
++                g_assert_cmpint((int)bidi->vis2log(col), ==, col);
++
++        Fixture forced;
++        auto* frow = forced.add(FLAG_IMPLICIT | FLAG_RTL);
++        append_text(frow, U"│abcا│");
++        auto* fbidi = forced.update(forced.ring.delta(), 6, false);
++        assert_bijection(fbidi, 6);
++        g_assert_cmpint((int)fbidi->vis2log(0), ==, 0);
++        g_assert_cmpint((int)fbidi->vis2log(5), ==, 5);
++        /* RTL paragraph of "abcا" displays as اabc between the borders. */
++        g_assert_cmpint((int)fbidi->vis2log(1), ==, 4);
++        g_assert_cmpint((int)fbidi->vis2log(2), ==, 1);
++        g_assert_cmpint((int)fbidi->vis2log(3), ==, 2);
++        g_assert_cmpint((int)fbidi->vis2log(4), ==, 3);
++}
++
++/* Empty columns past the row belong to the last run and sit on its left when RTL. */
++static void
++test_padding_belongs_to_last_segment(void)
++{
++        Fixture fx;
++        auto* row = fx.add(FLAG_IMPLICIT | FLAG_AUTO);
++        append_text(row, U"│ا");
++        auto* bidi = fx.update(fx.ring.delta(), 5, false);
++        assert_bijection(bidi, 5);
++        g_assert_cmpint((int)bidi->vis2log(0), ==, 0);
++        g_assert_cmpint((int)bidi->vis2log(1), ==, 4);
++        g_assert_cmpint((int)bidi->vis2log(2), ==, 3);
++        g_assert_cmpint((int)bidi->vis2log(3), ==, 2);
++        g_assert_cmpint((int)bidi->vis2log(4), ==, 1);
++        g_assert_true(bidi->vis_is_rtl(4));
++        g_assert_false(bidi->vis_is_rtl(0));
++}
++
++/* Shaping stops at a border: مم joins, م│م does not. */
++static void
++test_shaping_per_segment(void)
++{
++        Fixture joined;
++        auto* row = joined.add(FLAG_IMPLICIT | FLAG_AUTO);
++        append_text(row, U"│مم│");
++        auto* bidi = joined.update(joined.ring.delta(), 4, true);
++        assert_bijection(bidi, 4);
++        /* Logical م م is visual final then initial. */
++        g_assert_cmpuint(bidi->vis_get_shaped_char((int)bidi->log2vis(1), 0x0645), ==, 0xFEE3);
++        g_assert_cmpuint(bidi->vis_get_shaped_char((int)bidi->log2vis(2), 0x0645), ==, 0xFEE2);
++
++        Fixture split;
++        auto* srow = split.add(FLAG_IMPLICIT | FLAG_AUTO);
++        append_text(srow, U"م│م");
++        auto* sbidi = split.update(split.ring.delta(), 3, true);
++        assert_bijection(sbidi, 3);
++        g_assert_cmpint((int)sbidi->vis2log(1), ==, 1);
++        g_assert_cmpuint(sbidi->vis_get_shaped_char((int)sbidi->log2vis(0), 0x0645), ==, 0xFEE1);
++        g_assert_cmpuint(sbidi->vis_get_shaped_char((int)sbidi->log2vis(2), 0x0645), ==, 0xFEE1);
++}
++
++/* A combining mark stays on the shaped base. */
++static void
++test_combining_mark(void)
++{
++        Fixture fx;
++        auto* row = fx.add(FLAG_IMPLICIT | FLAG_AUTO);
++        vteunistr s = _vte_unistr_append_unichar(0x0645, 0x064E);
++        append_text(row, U"│");
++        append_cell(row, s, 1, false);
++        append_text(row, U"│");
++        auto* bidi = fx.update(fx.ring.delta(), 3, true);
++        assert_bijection(bidi, 3);
++        vteunistr got = bidi->vis_get_shaped_char((int)bidi->log2vis(1), s);
++        gunichar base = _vte_unistr_get_base(got);
++        g_assert_cmpuint(base, >=, 0xFE70);
++        g_assert_cmpuint(base, <=, 0xFEFF);
++        g_assert_cmpuint(got, ==, _vte_unistr_append_unichar(base, 0x064E));
++}
++
++/* Fullwidth neutral inside an RTL run: its two columns map in reverse and stay inside the box. */
++static void
++test_double_width(void)
++{
++        Fixture fx;
++        auto* row = fx.add(FLAG_IMPLICIT | FLAG_AUTO);
++        append_text(row, U"│");
++        append_cell(row, 0xFF1C, 2, false);
++        append_cell(row, 0xFF1C, 2, true);
++        append_text(row, U"ا│");
++        auto* bidi = fx.update(fx.ring.delta(), 5, false);
++        assert_bijection(bidi, 5);
++        g_assert_cmpint((int)bidi->vis2log(0), ==, 0);
++        g_assert_cmpint((int)bidi->vis2log(4), ==, 4);
++        g_assert_false(bidi->vis_is_rtl(0));
++        g_assert_false(bidi->vis_is_rtl(4));
++        int base_vis = (int)bidi->log2vis(1);
++        int frag_vis = (int)bidi->log2vis(2);
++        g_assert_cmpint(frag_vis + 1, ==, base_vis);
++        g_assert_true(bidi->vis_is_rtl(base_vis));
++        g_assert_true(bidi->vis_is_rtl(frag_vis));
++        g_assert_true(bidi->vis_is_rtl((int)bidi->log2vis(3)));
++}
++
++/* A soft-wrapped pair is one paragraph: borders are not pinned per row. */
++static void
++test_wrapped_paragraph_unchanged(void)
++{
++        Fixture fx;
++        auto* top = fx.add(FLAG_IMPLICIT | FLAG_AUTO);
++        append_text(top, U"│ا");
++        top->attr.soft_wrapped = true;
++        auto* bottom = fx.add(FLAG_IMPLICIT | FLAG_AUTO);
++        append_text(bottom, U"│");
++        auto* b0 = fx.update(fx.ring.delta(), 2, false);
++        auto* b1 = fx.view.get_bidirow(fx.ring.delta() + 1);
++        assert_bijection(b0, 2);
++        assert_bijection(b1, 2);
++        /* Old RTL line: the border does not stay in column 0. */
++        g_assert_cmpint((int)b0->vis2log(0), !=, 0);
++        g_assert_true(b0->base_is_rtl());
++}
++
++int
++main(int argc, char* argv[])
++{
++        g_test_init(&argc, &argv, nullptr);
++        g_test_add_func("/bidi/direction/majority-rtl", test_majority_rtl);
++        g_test_add_func("/bidi/direction/majority-ltr", test_majority_ltr);
++        g_test_add_func("/bidi/direction/explicit", test_explicit_direction);
++        g_test_add_func("/bidi/direction/fallback", test_fallback_when_nothing_to_count);
++        g_test_add_func("/bidi/border/arabic", test_borders_hold_arabic);
++        g_test_add_func("/bidi/border/no-rtl-char", test_borders_without_rtl_chars);
++        g_test_add_func("/bidi/border/segments", test_segments_own_direction);
++        g_test_add_func("/bidi/border/padding", test_padding_belongs_to_last_segment);
++        g_test_add_func("/bidi/border/shaping", test_shaping_per_segment);
++        g_test_add_func("/bidi/border/combining", test_combining_mark);
++        g_test_add_func("/bidi/border/double-width", test_double_width);
++        g_test_add_func("/bidi/border/wrapped", test_wrapped_paragraph_unchanged);
++        return g_test_run();
++}
+diff --git a/src/bidi.cc b/src/bidi.cc
+index 97f193f..3e6a667 100644
+--- a/src/bidi.cc
++++ b/src/bidi.cc
+@@ -43,6 +43,7 @@
+ #include "config.h"
+ 
+ #include "bidi.hh"
++#include "bayan.hh"
+ #include "debug.hh"
+ #include "vtedefines.hh"
+ #include "vteinternal.hh"
+@@ -373,6 +374,289 @@ BidiRunner::explicit_paragraph(vte::grid::row_t start, vte::grid::row_t end,
+ }
+ 
+ #if WITH_FRIBIDI
++/* Reorder one text run into columns [begin, seg_end).
++ * Cells [begin, content_end) hold the run; [content_end, seg_end) is padding
++ * that belongs to this run (the columns past row_data->len on the last run).
++ * The caller has already filled that range with the identity map.
++ * Returns false if FriBidi fails; the identity map is left in place.
++ */
++bool
++BidiRunner::map_text_segment(BidiRow* bidirow,
++                             VteRowData const* row_data,
++                             int begin,
++                             int content_end,
++                             int seg_end,
++                             bool rtl,
++                             bool do_shaping,
++                             bool* has_foreign)
++{
++        VteBidiChars* chars_array = &m_fribidi_chars_array;
++        VteBidiIndexes* map_array = &m_fribidi_map_array;
++        VteBidiIndexes* to_term_array = &m_fribidi_to_term_array;
++
++        *has_foreign = false;
++        if (begin >= seg_end)
++                return true;
++        if (content_end < begin)
++                content_end = begin;
++        if (content_end > seg_end)
++                content_end = seg_end;
++
++        vte_bidi_chars_set_size(chars_array, 0);
++        vte_bidi_indexes_set_size(map_array, 0);
++        vte_bidi_indexes_set_size(to_term_array, 0);
++        vte_bidi_chars_reserve(chars_array, content_end - begin + 8);
++        vte_bidi_indexes_reserve(map_array, content_end - begin + 8);
++        vte_bidi_indexes_reserve(to_term_array, content_end - begin + 8);
++
++        auto clear_arrays = [&]() {
++                vte_bidi_chars_set_size(chars_array, 0);
++                vte_bidi_indexes_set_size(map_array, 0);
++                vte_bidi_indexes_set_size(to_term_array, 0);
++        };
++
++        for (int tl = begin; tl < content_end; tl++) {
++                auto prev_len = vte_bidi_chars_get_size(chars_array);
++                FriBidiStrIndex val;
++
++                VteCell const* cell = _vte_row_data_get(row_data, tl);
++                if (cell->attr.fragment())
++                        continue;
++
++                _vte_unistr_append_to_gunichars(cell->c ? cell->c : ' ', chars_array);
++                vte_assert_cmpint(vte_bidi_chars_get_size(chars_array), >, prev_len);
++
++                val = prev_len;
++                vte_bidi_indexes_append(map_array, &val);
++                val = tl;
++                vte_bidi_indexes_append(to_term_array, &val);
++                prev_len++;
++                val = -1;
++                while (prev_len++ < vte_bidi_chars_get_size(chars_array)) {
++                        vte_bidi_indexes_append(map_array, &val);
++                        vte_bidi_indexes_append(to_term_array, &val);
++                }
++        }
++
++        int count = vte_bidi_chars_get_size(chars_array);
++        if (count == 0) {
++                clear_arrays();
++                return true;
++        }
++
++        FriBidiChar* fribidi_chars = vte_bidi_chars_get_data(chars_array);
++        FriBidiStrIndex* fribidi_map = vte_bidi_indexes_get_data(map_array);
++        FriBidiStrIndex* fribidi_to_term = vte_bidi_indexes_get_data(to_term_array);
++
++        static thread_local auto workspace = Workspace{};
++        workspace.reserve(count);
++
++        FriBidiCharType* fribidi_chartypes = workspace.char_types_data();
++        FriBidiBracketType* fribidi_brackettypes = workspace.bracket_types_data();
++        FriBidiJoiningType* fribidi_joiningtypes = workspace.joining_types_data();
++        FriBidiLevel* fribidi_levels = workspace.levels_data();
++
++        /* Direction is already decided. Pass it resolved, not as a weak hint. */
++        FriBidiParType pbase_dir = rtl ? FRIBIDI_PAR_RTL : FRIBIDI_PAR_LTR;
++
++        fribidi_get_bidi_types(fribidi_chars, count, fribidi_chartypes);
++        fribidi_get_bracket_types(fribidi_chars, count, fribidi_chartypes, fribidi_brackettypes);
++        fribidi_get_joining_types(fribidi_chars, count, fribidi_joiningtypes);
++        FriBidiLevel level = fribidi_get_par_embedding_levels_ex(fribidi_chartypes,
++                                                                fribidi_brackettypes,
++                                                                count,
++                                                                &pbase_dir,
++                                                                fribidi_levels) - 1;
++        if (level == (FriBidiLevel)(-1)) {
++                clear_arrays();
++                return false;
++        }
++
++        if (do_shaping) {
++                fribidi_join_arabic(fribidi_chartypes, count, fribidi_levels, fribidi_joiningtypes);
++                fribidi_shape_arabic(VTE_ARABIC_SHAPING_FLAGS, fribidi_levels, count, fribidi_joiningtypes, fribidi_chars);
++        }
++
++        if (!rtl && level == 0) {
++                /* Nothing to reorder or shape. The caller's identity map stands. */
++                clear_arrays();
++                return true;
++        }
++
++        bool mixed = false;
++        if (!rtl) {
++                mixed = true;
++        } else if (level > 1) {
++                mixed = true;
++        } else {
++                for (int i = 0; i < count; i++) {
++                        if (fribidi_levels[i] != 1) {
++                                mixed = true;
++                                break;
++                        }
++                }
++        }
++        /* A uniform RTL run is still "foreign" on a row whose base is LTR
++         * because the border cells next to it are not. */
++        *has_foreign = rtl || mixed;
++
++        level = fribidi_reorder_line(FRIBIDI_FLAGS_DEFAULT,
++                                     fribidi_chartypes,
++                                     count,
++                                     0,
++                                     pbase_dir,
++                                     fribidi_levels,
++                                     NULL,
++                                     fribidi_map) - 1;
++        if (level == (FriBidiLevel)(-1)) {
++                clear_arrays();
++                *has_foreign = false;
++                return false;
++        }
++
++        int tv = begin;
++        if (rtl) {
++                int unused = seg_end - content_end;
++                for (int u = 0; u < unused; u++, tv++) {
++                        bidirow->m_vis2log[tv] = seg_end - 1 - u;
++                        bidirow->m_vis_rtl[tv] = true;
++                        bidirow->m_vis_shaped_base_char[tv] = 0;
++                }
++        }
++        for (int fv = 0; fv < count; fv++) {
++                FriBidiStrIndex fl = fribidi_map[fv];
++                if (fl < 0)
++                        continue;
++                int tl = fribidi_to_term[fl];
++                VteCell const* cell = _vte_row_data_get(row_data, tl);
++                g_assert(cell != nullptr);
++                g_assert(!cell->attr.fragment());
++                unsigned int columns = cell->attr.columns();
++                g_assert(columns > 0);
++                if (FRIBIDI_LEVEL_IS_RTL(fribidi_levels[fl])) {
++                        for (unsigned int col = 0; col < columns; col++) {
++                                bidirow->m_vis2log[tv + col] = tl + columns - 1 - col;
++                                bidirow->m_vis_rtl[tv + col] = true;
++                                bidirow->m_vis_shaped_base_char[tv + col] = fribidi_chars[fl];
++                        }
++                        tv += columns;
++                } else {
++                        for (unsigned int col = 0; col < columns; col++) {
++                                bidirow->m_vis2log[tv] = tl;
++                                bidirow->m_vis_rtl[tv] = false;
++                                bidirow->m_vis_shaped_base_char[tv] = fribidi_chars[fl];
++                                tv++;
++                                tl++;
++                        }
++                }
++        }
++        if (!rtl) {
++                vte_assert_cmpint(tv, ==, content_end);
++                for (; tv < seg_end; tv++) {
++                        bidirow->m_vis2log[tv] = tv;
++                        bidirow->m_vis_rtl[tv] = false;
++                        bidirow->m_vis_shaped_base_char[tv] = 0;
++                }
++        }
++        vte_assert_cmpint(tv, ==, seg_end);
++
++        clear_arrays();
++        return true;
++}
++
++/* Keep box-drawing cells in their own columns and reorder each text run
++ * between them. Returns false when this row should take the normal path
++ * (no border, or no right-to-left character).
++ *
++ * m_base_rtl is left false. A segmented row is a grid, not one RTL line:
++ * the flag also mirrors off-screen columns and swaps arrow keys, and one
++ * value cannot describe every run. Per-cell vis_rtl still marks each run.
++ */
++bool
++BidiRunner::implicit_bordered_row(vte::grid::row_t row, bool do_shaping, bool rtl, bool autodir)
++{
++        VteRowData const* row_data = m_ringview->get_row(row);
++        int len = row_data->len;
++        int width = m_ringview->get_width();
++        if (len <= 0 || width <= 0)
++                return false;
++
++        std::vector<uint32_t> text(len);
++        bool has_border = false;
++        bool has_rtl = false;
++        for (int i = 0; i < len; i++) {
++                VteCell const* cell = _vte_row_data_get(row_data, i);
++                uint32_t cp;
++                if (cell->attr.fragment())
++                        cp = 0;
++                else if (!cell->c)
++                        cp = ' ';
++                else
++                        cp = _vte_unistr_get_base(cell->c);
++                text[i] = cp;
++                if (bayan::is_border(cp))
++                        has_border = true;
++                else if (cp != 0 && FRIBIDI_IS_RTL(fribidi_get_bidi_type(cp)))
++                        has_rtl = true;
++        }
++        if (!has_border || !has_rtl)
++                return false;
++
++        BidiRow* bidirow = m_ringview->get_bidirow_writable(row);
++        if (bidirow == nullptr)
++                return true;
++
++        bidirow->set_width(width);
++        bidirow->m_base_rtl = false;
++        bidirow->m_has_foreign = false;
++        for (int col = 0; col < width; col++) {
++                bidirow->m_log2vis[col] = col;
++                bidirow->m_vis2log[col] = col;
++                bidirow->m_vis_rtl[col] = false;
++                bidirow->m_vis_shaped_base_char[col] = 0;
++        }
++
++        auto segs = bayan::split_row(text.data(), text.size());
++        bool row_foreign = false;
++        for (size_t s = 0; s < segs.size(); s++) {
++                int begin = (int)segs[s].begin;
++                int end = (int)segs[s].end;
++                /* Columns past the row's text belong to the last run. */
++                if (s + 1 == segs.size())
++                        end = width;
++                if (end > width)
++                        end = width;
++                if (begin >= end || begin >= width)
++                        continue;
++                if (segs[s].border)
++                        continue;
++
++                int content_end = end < len ? end : len;
++                bool seg_rtl = rtl;
++                if (autodir) {
++                        size_t n = content_end > begin ? (size_t)(content_end - begin) : 0;
++                        seg_rtl = bayan::is_rtl(n ? text.data() + begin : nullptr, n, false);
++                }
++                bool foreign = false;
++                if (map_text_segment(bidirow, row_data, begin, content_end, end,
++                                     seg_rtl, do_shaping, &foreign) && foreign)
++                        row_foreign = true;
++        }
++        bidirow->m_has_foreign = row_foreign;
++
++        _VTE_DEBUG_IF(vte::debug::category::BIDI) {
++                for (int tl = 0; tl < width; tl++)
++                        bidirow->m_log2vis[tl] = -1;
++        }
++        for (int tv = 0; tv < width; tv++)
++                bidirow->m_log2vis[bidirow->m_vis2log[tv]] = tv;
++        _VTE_DEBUG_IF(vte::debug::category::BIDI) {
++                for (int tl = 0; tl < width; tl++)
++                        vte_assert_cmpint(bidirow->m_log2vis[tl], !=, -1);
++        }
++        return true;
++}
++
+ /* Figure out the mapping for the implicit paragraph between the given rows.
+  * Returns success. */
+ bool
+@@ -404,6 +688,12 @@ BidiRunner::implicit_paragraph(vte::grid::row_t start, vte::grid::row_t end, boo
+         rtl = row_data->attr.bidi_flags & VTE_BIDI_FLAG_RTL;
+         autodir = row_data->attr.bidi_flags & VTE_BIDI_FLAG_AUTO;
+ 
++        /* A single row with box drawing and RTL characters keeps its borders
++         * put. A wrapped paragraph is more than one row and stays below. */
++        if (end == start + 1 &&
++            implicit_bordered_row(start, do_shaping, rtl, autodir))
++                return true;
++
+         int lines[VTE_RINGVIEW_PARAGRAPH_LENGTH_MAX + 1];  /* offsets to the beginning of lines */
+         lines[0] = 0;
+         int line = 0;   /* line number within the paragraph */
+@@ -555,8 +845,16 @@ BidiRunner::implicit_paragraph(vte::grid::row_t start, vte::grid::row_t end, boo
+         fribidi_joiningtypes = workspace.joining_types_data();
+         fribidi_levels = workspace.levels_data();
+ 
+-        pbase_dir = autodir ? (rtl ? FRIBIDI_PAR_WRTL : FRIBIDI_PAR_WLTR)
+-                            : (rtl ? FRIBIDI_PAR_RTL  : FRIBIDI_PAR_LTR );
++        if (autodir) {
++                /* Share of strong letters, not FriBidi's first strong character.
++                 * With nothing to count, keep the explicit RTL flag. */
++                bool resolved_rtl = rtl;
++                if (count > 0)
++                        resolved_rtl = bayan::is_rtl((uint32_t const*)fribidi_chars, count, rtl);
++                pbase_dir = resolved_rtl ? FRIBIDI_PAR_RTL : FRIBIDI_PAR_LTR;
++        } else {
++                pbase_dir = rtl ? FRIBIDI_PAR_RTL : FRIBIDI_PAR_LTR;
++        }
+ 
+         fribidi_get_bidi_types (fribidi_chars, count, fribidi_chartypes);
+         fribidi_get_bracket_types (fribidi_chars, count, fribidi_chartypes, fribidi_brackettypes);
+diff --git a/src/bidi.hh b/src/bidi.hh
+index 46d2988..07b3c41 100644
+--- a/src/bidi.hh
++++ b/src/bidi.hh
+@@ -237,6 +237,19 @@ private:
+         void explicit_line_shape(vte::grid::row_t row);
+ 
+         bool implicit_paragraph(vte::grid::row_t start, vte::grid::row_t end, bool do_shaping);
++
++        /* One on-screen row that mixes box drawing with RTL text. */
++        bool implicit_bordered_row(vte::grid::row_t row, bool do_shaping, bool rtl, bool autodir);
++
++        /* BiDi for the cells of one text run, written into columns [begin, seg_end). */
++        bool map_text_segment(BidiRow* bidirow,
++                              VteRowData const* row_data,
++                              int begin,
++                              int content_end,
++                              int seg_end,
++                              bool rtl,
++                              bool do_shaping,
++                              bool* has_foreign);
+ #endif
+ };
+ 
+diff --git a/src/meson.build b/src/meson.build
+index ac1df21..9c3bfa0 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -222,6 +222,8 @@ vte_glue_sources = files(
+ 
+ libvte_common_sources = base16_sources + color_lightness_sources + cairo_glue_sources + color_sources + config_sources + debug_sources + glib_glue_sources + gtk_glue_sources + libc_glue_sources + modes_sources + pango_glue_sources + parser_sources + pastify_sources + pcre2_glue_sources + properties_sources + pty_sources + refptr_sources + regex_sources + std_glue_sources + utf8_sources + uuid_sources + vte_uuid_sources + vte_glue_sources + files(
+   'attr.hh',
++  'bayan.cc',
++  'bayan.hh',
+   'bidi.cc',
+   'bidi.hh',
+   'box-drawing.hh',
+@@ -689,6 +691,30 @@ test_base16 = executable(
+ 
+ test_units += [test_base16,]
+ 
++test_bayan = executable(
++  'test-bayan',
++  sources: config_sources + files('bayan-test.cc', 'bayan.cc', 'bayan.hh'),
++  dependencies: [glib_dep, fribidi_dep],
++  include_directories: top_inc,
++  install: false,
++)
++test_units += [test_bayan,]
++
++if get_option('gtk4')
++  # Ring and BidiRunner are not exported from the shared library
++  # (hidden visibility). Link the library's objects instead.
++  test_bidi = executable(
++    'test-bidi',
++    sources: config_sources + libvte_gtk4_public_headers + files('bidi-test.cc'),
++    objects: libvte_gtk4.extract_all_objects(recursive: false),
++    cpp_args: ['-DVTE_GTK=4'],
++    dependencies: libvte_gtk4_deps,
++    include_directories: [top_inc, vte_inc],
++    install: false,
++  )
++  test_units += [test_bidi,]
++endif
++
+ test_colors_sources = config_sources + debug_sources + glib_glue_sources + color_sources + files(
+   'color-test.cc',
+ )
+diff --git a/src/modes.py b/src/modes.py
+index 11af06c..d944109 100755
+--- a/src/modes.py
++++ b/src/modes.py
+@@ -1228,11 +1228,14 @@ modes = [
+ 
+     # Whether BiDi paragraph direction is autodetected.
+     #
+-    # Default: reset
++    # Default: set
+     #
+     # Reference: Terminal-wg/bidi
+     #
+-    mode_WHAT('VTE_BIDI_AUTO', 2501, default=False, flags=Flags.WRITABLE),
++    # This private build turns autodetection on so Arabic in terminal
++    # agents is ordered without an extra DECSET. ESC[?2501l still clears it.
++    #
++    mode_WHAT('VTE_BIDI_AUTO', 2501, default=True, flags=Flags.WRITABLE),
+ 
+     # XTERM:
+ 
+diff --git a/src/vte.cc b/src/vte.cc
+index 6fa8ade..338c276 100644
+--- a/src/vte.cc
++++ b/src/vte.cc
+@@ -8332,6 +8332,11 @@ Terminal::Terminal(vte::platform::Widget* w,
+         m_screen(&m_normal_screen),
+         m_termprops{termprops_registry()}
+ {
++        /* Private mode 2501 is on unless the application sends ESC[?2501l.
++         * The stored default in modes::Private is unchanged; set the bit
++         * before any row is created, and again after every reset. */
++        m_modes_private.set_VTE_BIDI_AUTO(true);
++
+         /* Inits allocation to 1x1 @ -1,-1 */
+         cairo_rectangle_int_t allocation;
+         gtk_widget_get_allocation(m_widget, &allocation);
+@@ -10738,6 +10743,8 @@ Terminal::reset(bool clear_tabstops,
+         m_modes_ecma.reset();
+         m_modes_private.clear_saved();
+         m_modes_private.reset();
++        /* Autodetection survives reset. ESC[?2501l clears it until then. */
++        m_modes_private.set_VTE_BIDI_AUTO(true);
+         m_decsace_is_rectangle = false; // DECSACE defaults to STREAM
+ 
+         /* Reset tabstops */
